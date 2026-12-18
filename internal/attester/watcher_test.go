@@ -2,110 +2,56 @@ package attester
 
 import (
 	"context"
-	"sync"
+	"errors"
 	"testing"
 	"time"
+
+	"github.com/use-assay/assay/internal/horizon"
 )
 
-type fakeSeverityScanner struct {
-	mu       sync.Mutex
-	severity Severity
-}
+func TestWatcherRunLogsOneFlagTransitionAndStops(t *testing.T) {
+	srv, _ := newFixtureHorizon(t)
+	_ = srv
 
-func (f *fakeSeverityScanner) Severity(context.Context) (Severity, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.severity, nil
-}
-
-func (f *fakeSeverityScanner) set(severity Severity) {
-	f.mu.Lock()
-	f.severity = severity
-	f.mu.Unlock()
-}
-
-type recordedTransition struct {
-	before Severity
-	after  Severity
-}
-
-type transitionRecorder struct {
-	mu          sync.Mutex
-	transitions []recordedTransition
-}
-
-func (r *transitionRecorder) LogSeverityTransition(_ context.Context, before, after Severity) error {
-	r.mu.Lock()
-	r.transitions = append(r.transitions, recordedTransition{before: before, after: after})
-	r.mu.Unlock()
-	return nil
-}
-
-func (r *transitionRecorder) count() int {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return len(r.transitions)
-}
-
-func TestWatcherRunLogsOneSeverityChangeAndStops(t *testing.T) {
-	scanner := &fakeSeverityScanner{severity: Clear}
-	recorder := &transitionRecorder{}
-	watcher := NewWatcher(scanner, 5*time.Millisecond, recorder)
+	h := horizon.New(srv.URL)
+	w := NewWatcher(watchConfig(t), h)
+	if err := w.Init(context.Background()); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
+	transitions := make(chan FlagTransition, 4)
 	done := make(chan error, 1)
-	go func() { done <- watcher.Run(ctx) }()
-
-	waitForScannerCall(t, scanner)
-	scanner.set(Clear)
-	time.Sleep(15 * time.Millisecond)
-	if got := recorder.count(); got != 0 {
-		t.Fatalf("unchanged severity logged %d transitions, want 0", got)
-	}
-
-	scanner.set(High)
-	deadline := time.Now().Add(time.Second)
-	for recorder.count() == 0 && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
-	}
-	if got := recorder.count(); got != 1 {
-		t.Fatalf("severity change logged %d transitions, want 1", got)
-	}
-
-	scanner.set(High)
-	time.Sleep(15 * time.Millisecond)
-	if got := recorder.count(); got != 1 {
-		t.Fatalf("unchanged severity logged another transition: got %d, want 1", got)
-	}
-	cancel()
+	go func() {
+		done <- w.Run(ctx, 5*time.Millisecond, func(tr FlagTransition) {
+			transitions <- tr
+		}, func(err error) {
+			t.Errorf("watch error: %v", err)
+		})
+	}()
 
 	select {
+	case tr := <-transitions:
+		if tr.From == tr.To {
+			t.Fatalf("logged unchanged flags: %+v", tr)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("watcher did not log the fixture transition")
+	}
+
+	select {
+	case extra := <-transitions:
+		t.Fatalf("unchanged poll logged an extra transition: %+v", extra)
+	case <-time.After(15 * time.Millisecond):
+	}
+
+	cancel()
+	select {
 	case err := <-done:
-		if err != nil {
-			t.Fatalf("Run returned error after cancellation: %v", err)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Run error = %v, want context cancellation", err)
 		}
 	case <-time.After(time.Second):
 		t.Fatal("Run did not stop after context cancellation")
-	}
-
-	if got := recorder.count(); got != 1 {
-		t.Fatalf("total logged transitions = %d, want 1", got)
-	}
-}
-
-func waitForScannerCall(t *testing.T, scanner *fakeSeverityScanner) {
-	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-	for {
-		if _, err := scanner.Severity(ctx); err != nil {
-			t.Fatalf("scanner initial read: %v", err)
-		}
-		select {
-		case <-ctx.Done():
-			t.Fatal("watcher did not start")
-		default:
-			return
-		}
 	}
 }
